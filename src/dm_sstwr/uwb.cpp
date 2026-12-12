@@ -1,4 +1,6 @@
 #include "dm_sstwr/uwb.h"
+#include "dm_sstwr/topology.h"
+#include "dm_sstwr/monitor_table.h"
 #include "dw3000.h"
 
 dwt_config_t config = {
@@ -38,31 +40,16 @@ static unsigned long last_collector_print_millis = 0;
 static uint8_t polling_pair_index = 0;
 static uint8_t next_request_id = 1;
 static uint8_t current_cycle_mask_seq = 0;
-static uint16_t current_cycle_measured_mask = 0;
-static uint16_t current_cycle_no_response_mask = 0;
-static uint16_t current_cycle_recovered_mask = 0;
+static PairMask current_cycle_measured_mask = 0;
+static PairMask current_cycle_no_response_mask = 0;
+static PairMask current_cycle_recovered_mask = 0;
 static uint8_t last_completed_cycle_seq = 0;
-static uint16_t last_completed_measured_mask = 0;
-static uint16_t last_completed_no_response_mask = 0;
-static uint16_t last_completed_recovered_mask = 0;
+static PairMask last_completed_measured_mask = 0;
+static PairMask last_completed_no_response_mask = 0;
+static PairMask last_completed_recovered_mask = 0;
 
-static const uint8_t node_uid[NUM_NODES] = {
-    NODE_A_UID, NODE_B_UID, NODE_C_UID,
-    NODE_D_UID, NODE_E_UID, NODE_F_UID};
-static const char *const node_label[NUM_NODES] = {
-    "A", "B", "C", "D", "E", "F"};
 static bool gateway_candidate_reachable[NUM_NODES];
 static float gateway_candidate_distance_m[NUM_NODES];
-
-static const uint8_t pair_from[PAIR_COUNT] = {
-    U1, U2, U2, U2, U2, U3, U4, U5, U3, U3, U4, U1, U1, U1, U1};
-
-static const uint8_t pair_to[PAIR_COUNT] = {
-    U2, U3, U4, U5, U6, U4, U5, U6, U5, U6, U6, U3, U4, U5, U6};
-
-static const char *const pair_label[PAIR_COUNT] = {
-    "AB", "BC", "BD", "BE", "BF", "CD", "DE", "EF",
-    "CE", "CF", "DF", "AC", "AD", "AE", "AF"};
 
 struct WallRecoveryRule
 {
@@ -87,12 +74,6 @@ static const uint8_t WALL_RECOVERY_RULE_COUNT =
 static bool time_before(unsigned long now, unsigned long deadline)
 {
     return (long)(now - deadline) < 0;
-}
-
-static bool is_known_uid(uint8_t uid)
-{
-    return uid == U1 || uid == U2 || uid == U3 ||
-           uid == U4 || uid == U5 || uid == U6;
 }
 
 static int node_index_from_uid(uint8_t uid)
@@ -259,7 +240,7 @@ static bool is_completed_scan_distance(uint8_t pair_index)
     {
         return false;
     }
-    const uint16_t pair_mask = (uint16_t)(1U << pair_index);
+    const PairMask pair_mask = pair_bit(pair_index);
     return ((last_completed_measured_mask |
              last_completed_recovered_mask) &
             pair_mask) != 0;
@@ -526,11 +507,6 @@ static void invalidate_distance(uint8_t pair_index)
     latest_fp_power_dbm[pair_index] = NAN;
 }
 
-static uint16_t pair_bit(uint8_t pair_index)
-{
-    return (uint16_t)(1U << pair_index);
-}
-
 static bool is_wall_recovery_target(uint8_t pair_index)
 {
     for (uint8_t i = 0; i < WALL_RECOVERY_RULE_COUNT; ++i)
@@ -546,7 +522,7 @@ static bool is_wall_recovery_target(uint8_t pair_index)
 static bool try_wall_recovery_rule(const WallRecoveryRule &rule)
 {
 #if ENABLE_DETERMINISTIC_WALL_RECOVERY
-    const uint16_t missing_bit = pair_bit(rule.missing_pair_index);
+    const PairMask missing_bit = pair_bit(rule.missing_pair_index);
     if (!(current_cycle_no_response_mask & missing_bit) ||
         (current_cycle_recovered_mask & missing_bit))
     {
@@ -558,7 +534,7 @@ static bool try_wall_recovery_rule(const WallRecoveryRule &rule)
         rule.baseline_pair_index,
         rule.second_height_pair_index,
     };
-    uint16_t required_mask = 0;
+    PairMask required_mask = 0;
     for (uint8_t pair_index : source_pairs)
     {
         required_mask |= pair_bit(pair_index);
@@ -1253,7 +1229,7 @@ static void print_setup_roster()
     }
     Serial.println(TAG_ID, HEX);
     Serial.println("MODE,U2_CENTERED_POLLING");
-    Serial.println("PAIR_ORDER,AB,BC,BD,BE,BF,CD,DE,EF,CE,CF,DF,AC,AD,AE,AF");
+    print_pair_order();
 #ifdef COLLECTOR_NODE
     Serial.print("COLLECTOR,B,serial_output=TABULAR_COMPLETED_SCAN,period_ms=");
     Serial.print(COLLECTOR_PRINT_INTERVAL_MS);
@@ -1283,51 +1259,19 @@ static void print_collector_table()
     }
     last_collector_print_millis = now;
 
-    Serial.println("\n=======================================================");
+    Serial.println();
     Serial.print("[UWB POLLING DISTANCE] SCAN: ");
     Serial.print(last_completed_cycle_seq);
     Serial.print(" | NEXT: ");
-    Serial.print(pair_label[polling_pair_index]);
+    Serial.print(pair_label[pair_scan_order[polling_pair_index]]);
     Serial.print(" | TIME: ");
     Serial.print(now);
     Serial.println(" ms");
-    Serial.println("-------------------------------------------------------");
-    Serial.println("| PAIR | DISTANCE(m) | RSSI(dBm) | STATUS | AGE(ms) |");
-    Serial.println("-------------------------------------------------------");
+    print_monitor_distance_table(now, is_completed_scan_distance);
 
-    for (int i = 0; i < PAIR_COUNT; ++i)
-    {
-        Serial.print("|  ");
-        Serial.print(pair_label[i]);
-        Serial.print("  | ");
-
-        if (is_completed_scan_distance((uint8_t)i))
-        {
-            Serial.print(latest_distances[i], 3);
-            Serial.print("       | ");
-            if (isfinite(latest_rx_power_dbm[i]))
-            {
-                Serial.print(latest_rx_power_dbm[i], 2);
-            }
-            else
-            {
-                Serial.print("nan");
-            }
-            Serial.print(latest_distance_recovered[i]
-                             ? " | RECOVERED | "
-                             : " | VALID | ");
-            Serial.println(now - latest_distance_ms[i]);
-        }
-        else
-        {
-            Serial.println("nan         | nan       | TIMEOUT | nan");
-        }
-    }
-    Serial.println("=======================================================");
-
-    const uint16_t fresh_mask =
+    const PairMask fresh_mask =
         last_completed_measured_mask | last_completed_recovered_mask;
-    const uint16_t recovered_mask = last_completed_recovered_mask;
+    const PairMask recovered_mask = last_completed_recovered_mask;
     Serial.print("Original_DIST,seq=");
     Serial.print(last_completed_cycle_seq);
     Serial.print(",ms=");
@@ -1362,17 +1306,18 @@ static void print_collector_table()
         }
     }
     Serial.print(",fresh_mask=0x");
-    Serial.print(fresh_mask, HEX);
+    print_pair_mask(fresh_mask);
     Serial.print(",recovered_mask=0x");
-    Serial.print(recovered_mask, HEX);
+    print_pair_mask(recovered_mask);
     Serial.print(",last_scan_seq=");
     Serial.print(last_completed_cycle_seq);
     Serial.print(",last_measured_mask=0x");
-    Serial.print(last_completed_measured_mask, HEX);
+    print_pair_mask(last_completed_measured_mask);
     Serial.print(",last_no_response_mask=0x");
-    Serial.print(last_completed_no_response_mask, HEX);
+    print_pair_mask(last_completed_no_response_mask);
     Serial.print(",last_recovered_mask=0x");
-    Serial.println(last_completed_recovered_mask, HEX);
+    print_pair_mask(last_completed_recovered_mask);
+    Serial.println();
 #endif
 }
 
@@ -1474,7 +1419,7 @@ void start_uwb()
 
 void polling_master()
 {
-    const uint8_t pair_index = polling_pair_index;
+    const uint8_t pair_index = pair_scan_order[polling_pair_index];
     float meters = 0.0f;
     float rx_power_dbm = NAN;
     float fp_power_dbm = NAN;
@@ -1483,7 +1428,7 @@ void polling_master()
     uint8_t measurer_uid = U0;
     uint8_t range_status = REPORT_STATUS_LOCAL_ERROR;
 
-    if (pair_index == 0)
+    if (polling_pair_index == 0)
     {
         current_cycle_mask_seq = cycle_seq_nb;
         current_cycle_measured_mask = 0;
@@ -1519,7 +1464,7 @@ void polling_master()
     pair_no_response =
         !ok && range_status == REPORT_STATUS_NO_RESPONSE;
 
-    const uint16_t current_pair_bit = pair_bit(pair_index);
+    const PairMask current_pair_bit = pair_bit(pair_index);
     if (ok)
     {
         const bool stored =
@@ -1529,9 +1474,9 @@ void polling_master()
         {
             current_cycle_measured_mask |= current_pair_bit;
             current_cycle_no_response_mask &=
-                (uint16_t)~current_pair_bit;
+                ~current_pair_bit;
             current_cycle_recovered_mask &=
-                (uint16_t)~current_pair_bit;
+                ~current_pair_bit;
             mark_gateway_candidate(pair_index, meters);
         }
         else

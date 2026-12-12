@@ -4,7 +4,7 @@
 
 #include "dw3000.h"
 
-#define NUM_NODES 6
+#define NUM_NODES 9
 #define UWB_RST 27
 #define UWB_IRQ 34
 #define UWB_SS 4
@@ -14,6 +14,9 @@
 #define TAG_FIREFIGHTER_D 0x02
 #define TAG_FIREFIGHTER_E 0x03
 #define TAG_FIREFIGHTER_F 0x04
+#define TAG_FIREFIGHTER_G 0x05
+#define TAG_FIREFIGHTER_H 0x06
+#define TAG_FIREFIGHTER_I 0x07
 
 #define U0 0
 #define U1 10
@@ -22,6 +25,9 @@
 #define U4 22
 #define U5 26
 #define U6 30
+#define U7 34
+#define U8 38
+#define U9 42
 #define BROADCAST_UID 0xFF
 
 #define NODE_A_UID U1
@@ -30,6 +36,9 @@
 #define NODE_D_UID U4
 #define NODE_E_UID U5
 #define NODE_F_UID U6
+#define NODE_G_UID U7
+#define NODE_H_UID U8
+#define NODE_I_UID U9
 
 // B is always the final collector. C is the fixed gateway and is available
 // only after completing a direct SS-TWR exchange with B in the current scan.
@@ -74,6 +83,24 @@
 #define ROLE_NAME "firefighter_worker"
 #define TAG_ID TAG_FIREFIGHTER_F
 #define UID NODE_F_UID
+#elif defined(MAIN_U7)
+#define APP_NAME "UWB DW3000 G FIREFIGHTER"
+#define ROLE_LABEL "G"
+#define ROLE_NAME "firefighter_worker"
+#define TAG_ID TAG_FIREFIGHTER_G
+#define UID NODE_G_UID
+#elif defined(MAIN_U8)
+#define APP_NAME "UWB DW3000 H FIREFIGHTER"
+#define ROLE_LABEL "H"
+#define ROLE_NAME "firefighter_worker"
+#define TAG_ID TAG_FIREFIGHTER_H
+#define UID NODE_H_UID
+#elif defined(MAIN_U9)
+#define APP_NAME "UWB DW3000 I FIREFIGHTER"
+#define ROLE_LABEL "I"
+#define ROLE_NAME "firefighter_worker"
+#define TAG_ID TAG_FIREFIGHTER_I
+#define UID NODE_I_UID
 #else
 #define APP_NAME "UWB DW3000 UNKNOWN"
 #define ROLE_LABEL "?"
@@ -122,7 +149,9 @@
 #define REPORT_STATUS_INVALID_RANGE 3
 #define REPORT_INVALID_CM 0xFFFF
 
-#define PAIR_COUNT 15
+#define PAIR_COUNT (NUM_NODES * (NUM_NODES - 1) / 2)
+using PairMask = uint64_t;
+static_assert(PAIR_COUNT <= 64, "PairMask cannot hold all distance pairs");
 #define PAIR_AB_INDEX 0
 #define PAIR_BD_INDEX 2
 #define PAIR_BF_INDEX 4
@@ -139,11 +168,20 @@
 #define COLLECTOR_PRINT_INTERVAL_MS 1000UL // Legacy fixed-gateway variant only.
 // Dynamic gateway: maximum cycle budget, not a minimum print interval.
 // Reserve UART time for the table + Original_DIST + GATEWAY + CIR at 115200 baud.
-// Keep the radio scan budget at 750 ms after adding the CIR output.
-#define COLLECTOR_MAX_CYCLE_MS 1050UL
-#define COLLECTOR_SERIAL_RESERVE_MS 300UL
-#define COLLECTOR_SCAN_BUDGET_MS (COLLECTOR_MAX_CYCLE_MS - COLLECTOR_SERIAL_RESERVE_MS)
-#define MAX_DISTANCE_AGE_MS 3000UL
+// Direct ranging is short, but a gateway can wait for two remote endpoints.
+// Reserve a complete gateway transaction before starting it: abandoning it
+// early leaves a worker busy and can falsely blacklist a healthy gateway.
+#define COLLECTOR_DIRECT_PAIR_BUDGET_MS 50UL
+#define COLLECTOR_GATEWAY_REQUEST_BUDGET_MS (TX_DONE_TIMEOUT_MS + GATEWAY_REPORT_WAIT_MS)
+#define COLLECTOR_GATEWAY_PAIR_BUDGET_MS (COLLECTOR_GATEWAY_REQUEST_BUDGET_MS + POLLING_PAIR_GAP_MS)
+#define COLLECTOR_DIRECT_PAIR_COUNT (NUM_NODES - 1)
+#define COLLECTOR_GATEWAY_PAIR_COUNT (PAIR_COUNT - COLLECTOR_DIRECT_PAIR_COUNT)
+#define COLLECTOR_SCAN_BUDGET_MS \
+    (COLLECTOR_DIRECT_PAIR_COUNT * COLLECTOR_DIRECT_PAIR_BUDGET_MS + \
+     COLLECTOR_GATEWAY_PAIR_COUNT * COLLECTOR_GATEWAY_PAIR_BUDGET_MS)
+#define COLLECTOR_SERIAL_RESERVE_MS 900UL
+#define COLLECTOR_MAX_CYCLE_MS (COLLECTOR_SCAN_BUDGET_MS + COLLECTOR_SERIAL_RESERVE_MS)
+#define MAX_DISTANCE_AGE_MS (3UL * COLLECTOR_MAX_CYCLE_MS)
 
 #define POLLING_PAIR_GAP_MS 10UL
 #define POLLING_DIRECTION_RETRY_GAP_MS 5UL

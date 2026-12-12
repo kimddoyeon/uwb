@@ -16,6 +16,8 @@
 //     build_src_filter = +<dm_sstwr/*.cpp> +<dm_sstwr/*.h> -<dm_sstwr/uwb.cpp>
 //     build_flags = -DMAIN_U2 -DUSE_DYNAMIC_GATEWAY
 #include "dm_sstwr/uwb.h"
+#include "dm_sstwr/topology.h"
+#include "dm_sstwr/monitor_table.h"
 #include "dw3000.h"
 
 #ifdef USE_DYNAMIC_GATEWAY
@@ -120,7 +122,7 @@ static void read_cir_window(CirWindow *window) {
 // PROVEN outranks even ENDPOINT. If an endpoint could have measured the pair it
 // would already have been tried first last scan and would itself be the proven
 // gateway, so a proven non-endpoint means the endpoint route was the one that
-// failed. Nodes acting as gateways move slowly relative to a sub-second scan, which is
+// failed. Nodes acting as gateways move slowly relative to a scan, which is
 // what makes last scan's assignment a better predictor than any static tier.
 //
 // This only reorders the candidates for a pair -- every pair is still attempted
@@ -191,21 +193,21 @@ static unsigned long collector_pair_deadline_ms = 0;
 static uint8_t polling_pair_index = 0;
 static uint8_t next_request_id = 1;
 static uint8_t current_cycle_mask_seq = 0;
-static uint16_t current_cycle_measured_mask = 0;
-static uint16_t current_cycle_no_response_mask = 0;
-static uint16_t current_cycle_recovered_mask = 0;
+static PairMask current_cycle_measured_mask = 0;
+static PairMask current_cycle_no_response_mask = 0;
+static PairMask current_cycle_recovered_mask = 0;
 // Pairs that actually got at least one ranging attempt this scan. A gateway-
 // routed pair with an empty candidate list is never asked at all, and without
 // this it reports the same nan + NO_RESPONSE as a pair that was asked and could
 // not be reached. The two mean opposite things to anything learning from the
 // log: the first says nothing about the pair, the second says the endpoints
 // could not hear each other.
-static uint16_t current_cycle_attempted_mask = 0;
+static PairMask current_cycle_attempted_mask = 0;
 static uint8_t last_completed_cycle_seq = 0;
-static uint16_t last_completed_measured_mask = 0;
-static uint16_t last_completed_no_response_mask = 0;
-static uint16_t last_completed_recovered_mask = 0;
-static uint16_t last_completed_attempted_mask = 0;
+static PairMask last_completed_measured_mask = 0;
+static PairMask last_completed_no_response_mask = 0;
+static PairMask last_completed_recovered_mask = 0;
+static PairMask last_completed_attempted_mask = 0;
 
 // Which gateway ended up measuring each pair this scan. U0 means "no gateway":
 // either a B-endpoint pair, or every candidate failed. Printed once per scan as
@@ -214,12 +216,6 @@ static uint8_t pair_gateway_uid[PAIR_COUNT];
 static uint8_t last_completed_pair_gateway_uid[PAIR_COUNT];
 // Keep the last successful route even if a later scan runs out of time.
 static uint8_t preferred_pair_gateway_uid[PAIR_COUNT];
-
-static const uint8_t node_uid[NUM_NODES] = {
-    NODE_A_UID, NODE_B_UID, NODE_C_UID,
-    NODE_D_UID, NODE_E_UID, NODE_F_UID};
-static const char *const node_label[NUM_NODES] = {
-    "A", "B", "C", "D", "E", "F"};
 
 // Gateway bookkeeping, rebuilt from scratch every scan so a node that moves out
 // of B's range stops being used without any RSSI threshold.
@@ -232,16 +228,8 @@ static uint8_t gateway_candidate_miss_count[NUM_NODES];
 // immediately after request_pair_via_gateway() returns, to tell "gateway is
 // silent" apart from "gateway answered but could not reach the pair".
 static bool last_report_reporter_responded = false;
-
-static const uint8_t pair_from[PAIR_COUNT] = {
-    U1, U2, U2, U2, U2, U3, U4, U5, U3, U3, U4, U1, U1, U1, U1};
-
-static const uint8_t pair_to[PAIR_COUNT] = {
-    U2, U3, U4, U5, U6, U4, U5, U6, U5, U6, U6, U3, U4, U5, U6};
-
-static const char *const pair_label[PAIR_COUNT] = {
-    "AB", "BC", "BD", "BE", "BF", "CD", "DE", "EF",
-    "CE", "CF", "DF", "AC", "AD", "AE", "AF"};
+// A shortened collector deadline or local TX error is not gateway silence.
+static bool last_report_wait_exhausted = false;
 
 static bool time_before(unsigned long now, unsigned long deadline) {
     return (long)(now - deadline) < 0;
@@ -259,6 +247,15 @@ static unsigned long radio_deadline(unsigned long timeout_ms) {
 static bool collector_has_time() {
     return !collector_budget_active ||
            time_before(millis(), collector_pair_deadline_ms);
+}
+
+static bool collector_has_time_for(unsigned long duration_ms) {
+    if (!collector_budget_active) {
+        return true;
+    }
+    const unsigned long now = millis();
+    return time_before(now, collector_pair_deadline_ms) &&
+           collector_pair_deadline_ms - now >= duration_ms;
 }
 
 static void budgeted_delay(unsigned long delay_ms) {
@@ -302,11 +299,6 @@ static void print_session_clock(unsigned long elapsed_ms) {
              total_seconds / 3600UL, (total_seconds / 60UL) % 60UL,
              total_seconds % 60UL, elapsed_ms % 1000UL, elapsed_ms);
     Serial.print(buf);
-}
-
-static bool is_known_uid(uint8_t uid) {
-    return uid == U1 || uid == U2 || uid == U3 ||
-           uid == U4 || uid == U5 || uid == U6;
 }
 
 static int node_index_from_uid(uint8_t uid) {
@@ -392,10 +384,6 @@ static uint8_t other_pair_endpoint(uint8_t pair_index, uint8_t endpoint_uid) {
         return pair_from[pair_index];
     }
     return U0;
-}
-
-static uint16_t pair_bit(uint8_t pair_index) {
-    return (uint16_t)(1U << pair_index);
 }
 
 static bool is_gateway_routed_pair(uint8_t pair_index) {
@@ -607,7 +595,7 @@ static bool is_completed_scan_distance(uint8_t pair_index) {
         latest_distance_seq[pair_index] != last_completed_cycle_seq) {
         return false;
     }
-    const uint16_t pair_mask = pair_bit(pair_index);
+    const PairMask pair_mask = pair_bit(pair_index);
     return ((last_completed_measured_mask |
              last_completed_recovered_mask) & pair_mask) != 0;
 }
@@ -1075,12 +1063,14 @@ static bool wait_for_report(uint8_t pair_index,
     *report_status_out = REPORT_STATUS_LOCAL_ERROR;
     clear_cir_window(&current_cir);
     last_report_reporter_responded = false;
+    last_report_wait_exhausted = false;
     if (pair_index >= PAIR_COUNT ||
         !is_known_uid(expected_reporter_uid) ||
         expected_request_id == 0) {
         return false;
     }
 
+    const unsigned long full_deadline_ms = millis() + report_wait_ms;
     const unsigned long deadline_ms = radio_deadline(report_wait_ms);
     clear_radio_status();
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
@@ -1183,6 +1173,7 @@ static bool wait_for_report(uint8_t pair_index,
 
     dwt_forcetrxoff();
     clear_radio_status();
+    last_report_wait_exhausted = !time_before(millis(), full_deadline_ms);
     *report_status_out = REPORT_STATUS_NO_RESPONSE;
     return false;
 }
@@ -1317,6 +1308,7 @@ static bool request_pair_via_gateway(uint8_t pair_index,
     // that call, and a leftover true from the previous pair would credit this
     // gateway with a response it never sent.
     last_report_reporter_responded = false;
+    last_report_wait_exhausted = false;
     if (UID != NODE_B_UID || gateway_uid == NODE_B_UID ||
         !is_known_uid(gateway_uid) ||
         !is_gateway_routed_pair(pair_index)) {
@@ -1458,7 +1450,10 @@ static bool collect_pair_via_gateways(uint8_t pair_index,
     }
 
     for (uint8_t i = 0; i < attempts; ++i) {
-        if (!collector_has_time()) {
+        // Do not send a command that B cannot wait long enough to finish.
+        // Otherwise a missing endpoint can keep this healthy gateway busy
+        // well into the next pair while B mistakes it for an offline node.
+        if (!collector_has_time_for(COLLECTOR_GATEWAY_REQUEST_BUDGET_MS)) {
             break;
         }
         const uint8_t gateway_uid = candidates[i].uid;
@@ -1488,7 +1483,7 @@ static bool collect_pair_via_gateways(uint8_t pair_index,
             // The gateway answered, it just could not reach this pair. Keep it
             // available for the remaining pairs.
             mark_gateway_responded(gateway_uid);
-        } else {
+        } else if (last_report_wait_exhausted) {
             drop_gateway_candidate(gateway_uid);
         }
 
@@ -1565,7 +1560,7 @@ static void print_setup_roster() {
     }
     Serial.println(TAG_ID, HEX);
     Serial.println("MODE,U2_CENTERED_POLLING");
-    Serial.println("PAIR_ORDER,AB,BC,BD,BE,BF,CD,DE,EF,CE,CF,DF,AC,AD,AE,AF");
+    print_pair_order();
 #ifdef COLLECTOR_NODE
     Serial.println("CIR_FORMAT,IPATOV_IQ18_LE,fp_index=Q10.6,pre=2,samples=4");
 #endif
@@ -1595,44 +1590,19 @@ static void print_collector_table() {
     // turn it negative.
     const unsigned long elapsed = session_ms();
 
-    Serial.println("\n=======================================================");
+    Serial.println();
     Serial.print("[UWB POLLING DISTANCE] SCAN: ");
     Serial.print(last_completed_cycle_seq);
     Serial.print(" | NEXT: ");
-    Serial.print(pair_label[polling_pair_index]);
+    Serial.print(pair_label[pair_scan_order[polling_pair_index]]);
     Serial.print(" | TIME: ");
     print_session_clock(elapsed);
     Serial.println();
-    Serial.println("-------------------------------------------------------");
-    Serial.println("| PAIR | DISTANCE(m) | RSSI(dBm) | STATUS | AGE(ms) |");
-    Serial.println("-------------------------------------------------------");
+    print_monitor_distance_table(now, is_completed_scan_distance);
 
-    for (int i = 0; i < PAIR_COUNT; ++i) {
-        Serial.print("|  ");
-        Serial.print(pair_label[i]);
-        Serial.print("  | ");
-
-        if (is_completed_scan_distance((uint8_t)i)) {
-            Serial.print(latest_distances[i], 3);
-            Serial.print("       | ");
-            if (isfinite(latest_rx_power_dbm[i])) {
-                Serial.print(latest_rx_power_dbm[i], 2);
-            } else {
-                Serial.print("nan");
-            }
-            Serial.print(latest_distance_recovered[i]
-                             ? " | RECOVERED | "
-                             : " | VALID | ");
-            Serial.println(now - latest_distance_ms[i]);
-        } else {
-            Serial.println("nan         | nan       | TIMEOUT | nan");
-        }
-    }
-    Serial.println("=======================================================");
-
-    const uint16_t fresh_mask =
+    const PairMask fresh_mask =
         last_completed_measured_mask | last_completed_recovered_mask;
-    const uint16_t recovered_mask = last_completed_recovered_mask;
+    const PairMask recovered_mask = last_completed_recovered_mask;
     // ms is the experiment clock, not board uptime, so a log replayed by
     // gat_distance_filter.py / uwb_probability_pipeline.py is timestamped from
     // the start of the run. It stays monotonic for the whole session; the only
@@ -1682,19 +1652,20 @@ static void print_collector_table() {
     }
     // A nan is only evidence about the pair when its attempted bit is set.
     Serial.print(",attempted_mask=0x");
-    Serial.print(last_completed_attempted_mask, HEX);
+    print_pair_mask(last_completed_attempted_mask);
     Serial.print(",fresh_mask=0x");
-    Serial.print(fresh_mask, HEX);
+    print_pair_mask(fresh_mask);
     Serial.print(",recovered_mask=0x");
-    Serial.print(recovered_mask, HEX);
+    print_pair_mask(recovered_mask);
     Serial.print(",last_scan_seq=");
     Serial.print(last_completed_cycle_seq);
     Serial.print(",last_measured_mask=0x");
-    Serial.print(last_completed_measured_mask, HEX);
+    print_pair_mask(last_completed_measured_mask);
     Serial.print(",last_no_response_mask=0x");
-    Serial.print(last_completed_no_response_mask, HEX);
+    print_pair_mask(last_completed_no_response_mask);
     Serial.print(",last_recovered_mask=0x");
-    Serial.println(last_completed_recovered_mask, HEX);
+    print_pair_mask(last_completed_recovered_mask);
+    Serial.println();
 
     // The gateway assignment for the whole scan, one line. Pairs B measured
     // itself and pairs no gateway could reach are simply absent.
@@ -1837,7 +1808,7 @@ void start_uwb() {
 void polling_master() {
     poll_session_reset();
 
-    const uint8_t pair_index = polling_pair_index;
+    const uint8_t pair_index = pair_scan_order[polling_pair_index];
     float meters = 0.0f;
     float rx_power_dbm = NAN;
     float fp_power_dbm = NAN;
@@ -1847,7 +1818,7 @@ void polling_master() {
     uint8_t range_status = REPORT_STATUS_LOCAL_ERROR;
     uint8_t attempts_made = 0;
 
-    if (pair_index == 0) {
+    if (polling_pair_index == 0) {
         collector_budget_active = true;
         collector_scan_deadline_ms = millis() + COLLECTOR_SCAN_BUDGET_MS;
         current_cycle_mask_seq = cycle_seq_nb;
@@ -1863,14 +1834,24 @@ void polling_master() {
         reset_gateway_candidates();
     }
 
-    // Give every remaining pair a share, so an unreachable early pair cannot
-    // consume the entire scan. Successful exchanges leave time for later pairs.
+    // Weight direct and gateway pairs by their complete transaction budgets.
+    // A gateway's failure report can take >120 ms when an endpoint is absent;
+    // splitting the old budget evenly gave it only ~50 ms and dropped it early.
+    unsigned long remaining_budget_ms = 0;
+    for (uint8_t pos = polling_pair_index; pos < PAIR_COUNT; ++pos) {
+        remaining_budget_ms += is_gateway_routed_pair(pair_scan_order[pos])
+            ? COLLECTOR_GATEWAY_PAIR_BUDGET_MS
+            : COLLECTOR_DIRECT_PAIR_BUDGET_MS;
+    }
+    const unsigned long pair_budget_ms = is_gateway_routed_pair(pair_index)
+        ? COLLECTOR_GATEWAY_PAIR_BUDGET_MS
+        : COLLECTOR_DIRECT_PAIR_BUDGET_MS;
     const unsigned long pair_start_ms = millis();
     const unsigned long remaining_ms =
         time_before(pair_start_ms, collector_scan_deadline_ms)
             ? collector_scan_deadline_ms - pair_start_ms : 0;
     collector_pair_deadline_ms =
-        pair_start_ms + remaining_ms / (PAIR_COUNT - pair_index);
+        pair_start_ms + remaining_ms * pair_budget_ms / remaining_budget_ms;
 
     if (!collector_has_time()) {
         range_status = REPORT_STATUS_NO_RESPONSE;
@@ -1899,7 +1880,7 @@ void polling_master() {
         attempts_made > 0 && !ok &&
         range_status == REPORT_STATUS_NO_RESPONSE;
 
-    const uint16_t current_pair_bit = pair_bit(pair_index);
+    const PairMask current_pair_bit = pair_bit(pair_index);
     if (attempts_made > 0) {
         current_cycle_attempted_mask |= current_pair_bit;
     }
@@ -1912,9 +1893,9 @@ void polling_master() {
                 current_cir.valid ? measurer_uid : U0;
             current_cycle_measured_mask |= current_pair_bit;
             current_cycle_no_response_mask &=
-                (uint16_t)~current_pair_bit;
+                ~current_pair_bit;
             current_cycle_recovered_mask &=
-                (uint16_t)~current_pair_bit;
+                ~current_pair_bit;
             mark_gateway_candidate(pair_index, meters);
         } else {
             invalidate_distance(pair_index);
