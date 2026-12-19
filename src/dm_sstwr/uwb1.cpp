@@ -105,9 +105,8 @@ static void read_cir_window(CirWindow *window) {
     window->valid = true;
 }
 
-// Every node except B may act as a gateway, so the candidate list can never be
-// longer than that.
-#define GATEWAY_CANDIDATE_SLOTS (NUM_NODES - 1)
+// Only active nodes other than the collector B can relay.
+#define GATEWAY_CANDIDATE_SLOTS (ACTIVE_NODE_COUNT - 1)
 
 // Try alternative gateways only while this pair's share of the scan remains.
 #define MAX_GATEWAY_ATTEMPTS_PER_PAIR GATEWAY_CANDIDATE_SLOTS
@@ -188,8 +187,9 @@ static unsigned long last_worker_summary_millis = 0;
 static unsigned long session_start_ms = 0;
 
 static bool collector_budget_active = false;
-static unsigned long collector_scan_deadline_ms = 0;
+static unsigned long collector_block_deadline_ms = 0;
 static unsigned long collector_pair_deadline_ms = 0;
+static uint8_t block_index = 0;
 static uint8_t polling_pair_index = 0;
 static uint8_t next_request_id = 1;
 static uint8_t current_cycle_mask_seq = 0;
@@ -387,7 +387,7 @@ static uint8_t other_pair_endpoint(uint8_t pair_index, uint8_t endpoint_uid) {
 }
 
 static bool is_gateway_routed_pair(uint8_t pair_index) {
-    return pair_index < PAIR_COUNT &&
+    return active_pair(pair_index) &&
            !pair_contains_uid(pair_index, NODE_B_UID);
 }
 
@@ -399,11 +399,10 @@ static void reset_gateway_candidates() {
     }
 }
 
-// Called after every B-endpoint pair. The scan order puts AB, BC, BD, BE, and
-// BF first, so the candidate list is complete before the first gateway-routed
-// pair is attempted.
+// All active B links are probed before the first gateway-routed pair.
 static void mark_gateway_candidate(uint8_t pair_index, float meters) {
-    if (UID != NODE_B_UID || !pair_contains_uid(pair_index, NODE_B_UID)) {
+    if (UID != NODE_B_UID || !active_pair(pair_index) ||
+        !pair_contains_uid(pair_index, NODE_B_UID)) {
         return;
     }
 
@@ -508,7 +507,7 @@ static uint8_t build_gateway_candidates(
     uint8_t count = 0;
     for (int i = 0; i < NUM_NODES; ++i) {
         const uint8_t uid = node_uid[i];
-        if (uid == NODE_B_UID) {
+        if (uid == NODE_B_UID || uid == NODE_A_UID) {
             continue;
         }
 
@@ -842,7 +841,7 @@ static bool send_range_response(const uint8_t *poll_frame,
     const uint8_t initiator_uid = poll_frame[MSG_SID_IDX];
     const uint8_t pair_index = poll_frame[MSG_PAIR_IDX];
 
-    if (!is_known_uid(initiator_uid) || pair_index >= PAIR_COUNT) {
+    if (!is_known_uid(initiator_uid) || !active_pair(pair_index)) {
         return false;
     }
     if (!pair_contains_uid(pair_index, UID) ||
@@ -1582,24 +1581,25 @@ static void print_setup_roster() {
     Serial.println("Setup over........");
 }
 
-static void print_collector_table() {
+static void print_collector_table(uint8_t phase) {
 #ifdef COLLECTOR_NODE
+    const bool complete = phase == block_count;
+    if (complete) {
+        Serial.println();
+        Serial.print("[UWB POLLING DISTANCE] SCAN: ");
+        Serial.print(last_completed_cycle_seq);
+        Serial.print(" | NEXT: ");
+        Serial.print(pair_label[pair_scan_order[polling_pair_index]]);
+        Serial.print(" | TIME: ");
+        print_session_clock(session_ms());
+        Serial.println();
+        print_monitor_distance_table(millis(), is_completed_scan_distance);
+    }
+
+    // Use one acquisition clock for the whole row, including across millis()
+    // wrap. Sending a distance again as context never resets its age.
     const unsigned long now = millis();
-    // AGE below stays on the raw millis() clock: it is a difference of two
-    // timestamps, so the anchor cancels out and a mid-run session reset cannot
-    // turn it negative.
-    const unsigned long elapsed = session_ms();
-
-    Serial.println();
-    Serial.print("[UWB POLLING DISTANCE] SCAN: ");
-    Serial.print(last_completed_cycle_seq);
-    Serial.print(" | NEXT: ");
-    Serial.print(pair_label[pair_scan_order[polling_pair_index]]);
-    Serial.print(" | TIME: ");
-    print_session_clock(elapsed);
-    Serial.println();
-    print_monitor_distance_table(now, is_completed_scan_distance);
-
+    const unsigned long elapsed = now - session_start_ms;
     const PairMask fresh_mask =
         last_completed_measured_mask | last_completed_recovered_mask;
     const PairMask recovered_mask = last_completed_recovered_mask;
@@ -1665,7 +1665,20 @@ static void print_collector_table() {
     print_pair_mask(last_completed_no_response_mask);
     Serial.print(",last_recovered_mask=0x");
     print_pair_mask(last_completed_recovered_mask);
+    Serial.print(",phase=");
+    Serial.print(phase);
+    for (uint8_t i = 0; i < PAIR_COUNT; ++i) {
+        if (!is_completed_scan_distance(i)) continue;
+        Serial.print(",age_");
+        Serial.print(pair_label[i]);
+        Serial.print("=");
+        Serial.print(now - latest_distance_ms[i]);
+    }
     Serial.println();
+    if (!complete) {
+        Serial.flush();
+        return;
+    }
 
     // The gateway assignment for the whole scan, one line. Pairs B measured
     // itself and pairs no gateway could reach are simply absent.
@@ -1725,6 +1738,7 @@ static void handle_worker_frame(const uint8_t *frame, uint64_t rx_timestamp) {
 
     const uint8_t func = frame[MSG_FUNC_IDX];
     const uint8_t pair_index = frame[MSG_PAIR_IDX];
+    if (UID == NODE_A_UID || !active_pair(pair_index)) return;
 
     if (func == FUNC_CODE_RANGE_POLL && frame[MSG_DID_IDX] == UID) {
         worker_debug_note_poll();
@@ -1808,6 +1822,7 @@ void start_uwb() {
 void polling_master() {
     poll_session_reset();
 
+    const ScanBlock &block = scan_blocks[block_index];
     const uint8_t pair_index = pair_scan_order[polling_pair_index];
     float meters = 0.0f;
     float rx_power_dbm = NAN;
@@ -1818,9 +1833,12 @@ void polling_master() {
     uint8_t range_status = REPORT_STATUS_LOCAL_ERROR;
     uint8_t attempts_made = 0;
 
-    if (polling_pair_index == 0) {
+    if (polling_pair_index == block.begin) {
         collector_budget_active = true;
-        collector_scan_deadline_ms = millis() + COLLECTOR_SCAN_BUDGET_MS;
+        collector_block_deadline_ms = millis() + block.budget_ms;
+        if (block.begin == 0) reset_gateway_candidates();
+    }
+    if (block_index == 0 && polling_pair_index == 0) {
         current_cycle_mask_seq = cycle_seq_nb;
         current_cycle_measured_mask = 0;
         current_cycle_no_response_mask = 0;
@@ -1829,16 +1847,22 @@ void polling_master() {
         for (int i = 0; i < PAIR_COUNT; ++i) {
             pair_gateway_uid[i] = U0;
         }
-        // Relearn the gateway set every scan so a node that moved keeps no
-        // stale standing.
-        reset_gateway_candidates();
     }
+
+    // A repeat replaces, never accumulates with, its earlier attempt. Even
+    // a skipped retry must not inherit an old success, failure or gateway.
+    const PairMask current_pair_bit = pair_bit(pair_index);
+    current_cycle_attempted_mask &= ~current_pair_bit;
+    current_cycle_measured_mask &= ~current_pair_bit;
+    current_cycle_no_response_mask &= ~current_pair_bit;
+    current_cycle_recovered_mask &= ~current_pair_bit;
+    pair_gateway_uid[pair_index] = U0;
 
     // Weight direct and gateway pairs by their complete transaction budgets.
     // A gateway's failure report can take >120 ms when an endpoint is absent;
     // splitting the old budget evenly gave it only ~50 ms and dropped it early.
     unsigned long remaining_budget_ms = 0;
-    for (uint8_t pos = polling_pair_index; pos < PAIR_COUNT; ++pos) {
+    for (uint8_t pos = polling_pair_index; pos < block.end; ++pos) {
         remaining_budget_ms += is_gateway_routed_pair(pair_scan_order[pos])
             ? COLLECTOR_GATEWAY_PAIR_BUDGET_MS
             : COLLECTOR_DIRECT_PAIR_BUDGET_MS;
@@ -1848,8 +1872,8 @@ void polling_master() {
         : COLLECTOR_DIRECT_PAIR_BUDGET_MS;
     const unsigned long pair_start_ms = millis();
     const unsigned long remaining_ms =
-        time_before(pair_start_ms, collector_scan_deadline_ms)
-            ? collector_scan_deadline_ms - pair_start_ms : 0;
+        time_before(pair_start_ms, collector_block_deadline_ms)
+            ? collector_block_deadline_ms - pair_start_ms : 0;
     collector_pair_deadline_ms =
         pair_start_ms + remaining_ms * pair_budget_ms / remaining_budget_ms;
 
@@ -1880,7 +1904,6 @@ void polling_master() {
         attempts_made > 0 && !ok &&
         range_status == REPORT_STATUS_NO_RESPONSE;
 
-    const PairMask current_pair_bit = pair_bit(pair_index);
     if (attempts_made > 0) {
         current_cycle_attempted_mask |= current_pair_bit;
     }
@@ -1915,26 +1938,25 @@ void polling_master() {
         }
     }
 
-    bool cycle_completed = false;
     ++polling_pair_index;
-    if (polling_pair_index >= PAIR_COUNT) {
+    if (polling_pair_index >= block.end) {
+        const uint8_t phase = block_index + 1;
         last_completed_cycle_seq = current_cycle_mask_seq;
         last_completed_measured_mask = current_cycle_measured_mask;
         last_completed_no_response_mask =
             current_cycle_no_response_mask;
         last_completed_recovered_mask = current_cycle_recovered_mask;
         last_completed_attempted_mask = current_cycle_attempted_mask;
-        for (int i = 0; i < PAIR_COUNT; ++i) {
-            last_completed_pair_gateway_uid[i] = pair_gateway_uid[i];
+        if (phase == block_count) {
+            for (int i = 0; i < PAIR_COUNT; ++i) {
+                last_completed_pair_gateway_uid[i] = pair_gateway_uid[i];
+            }
+            ++cycle_seq_nb;
         }
-        polling_pair_index = 0;
-        ++cycle_seq_nb;
-        cycle_completed = true;
-    }
-
-    if (cycle_completed) {
+        block_index = phase % block_count;
+        polling_pair_index = scan_blocks[block_index].begin;
         collector_budget_active = false;
-        print_collector_table();
+        print_collector_table(phase);
     } else {
         budgeted_delay(POLLING_PAIR_GAP_MS);
     }
